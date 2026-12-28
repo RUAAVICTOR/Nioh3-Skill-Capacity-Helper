@@ -13,7 +13,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 REPOSITORY = "RUAAVICTOR/Nioh3-Skill-Capacity-Helper"
 PROJECT_URL = f"https://github.com/{REPOSITORY}"
 RELEASE_URL = f"{PROJECT_URL}/releases/latest"

@@ -7,7 +7,7 @@ This is a standalone version of the skill capacity checker in [Nioh 3 Scroll Gen
 ## Using the helper
 
 1. Run Nioh3-Skill-Capacity-Helper.exe on 64-bit Windows with Microsoft Edge WebView2.
-2. Select a local save or open a SAVEDATA.BIN file. The game can stay closed for read-only analysis.
+2. Auto-match compares each local save with the running game using capacity, held notes and picked map IDs. The selector shows Common, Samurai and Ninja capacity and local file modification time. If several saves match, no save matches, or a slot cannot be read, the displayed save remains read-only until a matching slot is selected. Manual selection stays in effect until you choose automatic matching again. Opening a file directly is always read-only. The game can stay closed for offline analysis.
 3. Check Common, Samurai and Ninja capacity. Explore five era maps, region rewards, first clears and Sudama inventory. Search the mission list by enemy, landmark or scroll name.
 
 Live integration targets PC game version **3.1.1.0**. Back up your save before using live markers or item grants. These actions modify the running game and changes can persist when the game saves. The three Shimabara encounter descriptions are based on game data. Exact routes and reward timing still need live verification.

@@ -97,6 +97,7 @@
   .toplinks button:hover { background: #dde8f5; }
   #linkNotice { overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
   #checkUpdate.available { background: #e4f5ed; border-color: #549b7b; color: #126043; }
+  @media(max-width:1200px) { .topbar #liveText { max-width: 150px; } .drag-spacer { min-width:0; } }
   .topbar-right {
     display: flex;
     align-items: center;
@@ -575,7 +576,7 @@
     <div class="topbar-right">
       <span class="live-pill" id="livePill"><i class="live-dot"></i><span id="liveText">正在检测游戏连接...</span></span>
       <button class="btn" id="refreshLive" title="重新检测并同步游戏状态">↻ 刷新</button>
-      <select id="saveSelect" title="选择本机存档" style="max-width:210px;"></select>
+      <select id="saveSelect" title="选择本机存档" style="width:clamp(195px, 23vw, 345px);"></select>
       <button class="btn" id="btnPickFile">打开其他存档</button>
       <input type="file" id="fileInput" accept=".bin,.BIN" style="display:none" />
       <div class="win-controls" id="winControls">
@@ -773,6 +774,8 @@ let DATA = null;
 let LIVE = null, BUSY = false, loading = false;
 let reqSeq = 0, liveSeq = 0, localPath = '', baseline = null;
 const localPaths = new Set();
+let automatic = true, matchBlock = '';
+const slotCache = new Map();
 
 function setBusy(value) {
   BUSY = value;
@@ -807,13 +810,24 @@ function saveMismatch(status) {
   if (!DATA) return localPaths.size ? '本机存档未加载' : '未检测到本机存档';
   if (!localPaths.has(localPath)) return '外部存档';
   if (baseline && status.pid !== baseline.pid) return '游戏进程已变化';
-  const saved = baseline || {
-    capacity: DATA.summary,
-    bag_notes: Object.fromEntries(DATA.summary.map(s => [s.category, s.notes_held])),
-    live_picked_ids: DATA.map_points.filter(p => p.opened).map(p => p.object_id)
+  if (matchBlock) return matchBlock;
+  return compareProgress(baseline || snapshot(DATA), status);
+}
+
+function snapshot(data) {
+  return {
+    hash: data.meta?.file_sha256,
+    capacity: data.summary,
+    bag_notes: Object.fromEntries(data.summary.map(s => [s.category, s.notes_held])),
+    live_picked_ids: data.map_points.filter(p => p.opened).map(p => p.object_id)
   };
+}
+
+function compareProgress(saved, status) {
   const issues = [];
-  if (saved.capacity.length !== 3) return '存档容量数据不完整';
+  if (saved.capacity.length !== 3 || status.capacity?.length !== 3 ||
+      !['common','samurai','ninja'].every(cat => saved.capacity.some(s => s.category === cat) &&
+        Number.isInteger(saved.bag_notes[cat]))) return '存档容量数据不完整';
   for (const item of saved.capacity) {
     const cur = status.capacity?.find(c => c.category === item.category);
     if (!cur || cur.base !== item.base || cur.added !== item.added) issues.push('容量');
@@ -981,34 +995,134 @@ function pointTitle(pt) {
   return `${reg} · ${kind}`;
 }
 
-async function init(retry = false) {
-  const previous = reqSeq;
+function chooseSlot(slots, status, preferred) {
+  const valid = slots.filter(s => s.profile);
+  const fallback = valid.find(s => s.path === preferred) || valid[0];
+  if (!status.connected) return {slot: fallback, block: ''};
+  const matches = valid.filter(s => !compareProgress(s.profile, status));
+  const block = matches.length > 1 ? '多份匹配，请手动选档' :
+    valid.length !== slots.length ? '部分存档读取失败，请选档' :
+    matches.length === 0 ? '无匹配，请核对角色并保存' : '';
+  return {slot: block ? fallback : matches[0], block};
+}
+
+function renderSlots(slots) {
+  const sel = $('saveSelect');
+  const labels = slots.map((s, i) => {
+    const caps = s.profile?.capacity;
+    const values = caps ? ['common','samurai','ninja'].map(cat =>
+      caps.find(c => c.category === cat)?.total ?? '?') : null;
+    return '存档 ' + (i+1) + ' · ' + (values ?
+      '共' + values[0] + ' 武' + values[1] + ' 忍' + values[2] : '读取失败') + ' · ' + s.modified;
+  });
+  const current = slots.findIndex(s => s.path === localPath);
+  const auto = automatic && current >= 0 ? '自动 · ' + labels[current] : '自动匹配游戏角色';
+  sel.replaceChildren(new Option(slots.length ? auto : '未检测到本机存档', ''));
+  slots.forEach((s, i) => sel.add(new Option(labels[i], s.path)));
+  sel.value = automatic ? '' : localPath;
+  sel.title = (current >= 0 ? labels[current] : auto) + '（共通 / 武士 / 忍者 · 最后保存时间）';
+}
+
+async function readSlot(path) {
+  const res = await fetch('/api/analyze-path', {
+    method: 'POST', headers: {'Content-Type':'application/json','X-Nioh3-Client':'capacity-helper'},
+    body: JSON.stringify({path}), signal: timeoutSignal(20000)
+  });
+  if (!res.ok) throw new Error('本机存档读取失败，请保存后刷新');
+  return res.json();
+}
+
+async function scanSlots(manualPath = '', force = false) {
+  if (BUSY) return;
+  const previousBlock = matchBlock;
+  const seq = beginLoad();
+  showError('');
   try {
-    const [cfgRes, savesRes] = await Promise.all([fetch('/api/map-config'), fetch('/api/saves')]);
-    if (!cfgRes.ok || !savesRes.ok) throw new Error("无法读取本机存档列表");
-    MAP_CFG = await cfgRes.json();
-    const saves = (await savesRes.json()).saves || [];
-    if (retry && previous !== reqSeq) return;
-    const sel = $('saveSelect');
-    localPaths.clear();
-    saves.forEach(s => localPaths.add(s.path));
-    if (saves.length) {
-      sel.innerHTML = saves.map((s, idx) => `<option value="${esc(s.path)}">本机存档 ${idx + 1}</option>`).join('');
-      if (!reqSeq || (retry && !DATA)) await loadSaveByPath(saves[0].path);
-      else sel.selectedIndex = -1;
-    } else {
-      sel.innerHTML = '<option value="">未检测到本机存档</option>';
+    const res = await fetch('/api/saves', {signal: timeoutSignal(12000)});
+    if (!res.ok) throw new Error('无法读取本机存档列表');
+    const slots = (await res.json()).saves || [];
+    if (seq !== reqSeq) return;
+    for (const slot of slots) {
+      const cached = slotCache.get(slot.path);
+      if (!force && slot.stamp && cached?.stamp === slot.stamp) {
+        slot.profile = cached.profile;
+        continue;
+      }
+      try {
+        const data = await readSlot(slot.path);
+        if (seq !== reqSeq) return;
+        slot.profile = snapshot(data);
+        slotCache.set(slot.path, {stamp:slot.stamp, profile:slot.profile});
+      } catch {
+        if (seq !== reqSeq) return;
+        slotCache.delete(slot.path);
+        traceUI('unreadable slot=' + (slots.indexOf(slot)+1));
+      }
     }
+    const status = await readStatus();
+    if (seq !== reqSeq) return;
+    localPaths.clear();
+    slots.forEach(s => localPaths.add(s.path));
+    for (const key of slotCache.keys()) if (!localPaths.has(key)) slotCache.delete(key);
+    automatic = !manualPath;
+    const choice = automatic ? chooseSlot(slots, status, localPath) :
+      {slot: slots.find(s => s.path === manualPath), block: ''};
+    matchBlock = choice.block;
+    const selected = choice.slot;
+    traceUI((automatic ? 'auto' : 'manual') + ' slot=' + (slots.indexOf(selected)+1) +
+      ' total=' + slots.length + ' ' + matchBlock);
+    if (!selected?.profile) {
+      renderSlots(slots);
+      $('saveSelect').selectedIndex = -1;
+      throw new Error(slots.length ? '无法读取该存档，请手动选择其他角色' : '未检测到本机存档');
+    }
+    if (!force && choice.block && choice.block === previousBlock && selected.path === localPath &&
+        DATA && selected.profile.hash && DATA.meta?.file_sha256 === selected.profile.hash) {
+      renderSlots(slots);
+      loading = false;
+      applyLive(status);
+      return;
+    }
+    // Re-read the chosen file and recheck live progress before enabling any action.
+    const data = await readSlot(selected.path);
+    if (seq !== reqSeq) return;
+    if (automatic && status.connected && compareProgress(snapshot(data), status) && !matchBlock)
+      matchBlock = '存档已变化，请刷新';
+    localPath = selected.path;
+    DATA = data;
+    selected.profile = snapshot(data);
+    renderSlots(slots);
+    selectedPointId = zoomedPointId = null;
+    populateEraSelect();
+    renderAll();
+    loading = false;
+    if (automatic && !status.connected) matchBlock = '等待自动匹配';
+    applyLive(status);
+  } catch (e) {
+    if (seq !== reqSeq) return;
+    loading = false;
+    $('saveSelect').selectedIndex = -1;
+    matchBlock = '请重新选择本机存档';
+    traceUI('slot selection failed');
+    showError(e.message);
+    applyLive({connected:false, error:'本机存档未加载'});
+  }
+}
+
+async function init() {
+  const seq = reqSeq;
+  try {
+    const cfg = await fetch('/api/map-config');
+    if (!cfg.ok) throw new Error('无法加载地图');
+    MAP_CFG = await cfg.json();
+    if (seq === reqSeq) await scanSlots();
   } catch (e) {
     traceUI('initialization failed');
     showError('初始化失败：' + e.message);
   }
-  if (!reqSeq || (retry && !DATA && previous === reqSeq)) refreshLive();
 }
 
-async function refreshLive() {
-  if (BUSY || loading) return;
-  const view = reqSeq, seq = ++liveSeq;
+async function readStatus() {
   let status;
   try {
     const res = await fetch('/api/live/status', {signal: timeoutSignal(12000)});
@@ -1019,7 +1133,18 @@ async function refreshLive() {
     traceUI(timedOut ? 'status timeout' : 'status request failed');
     status = { connected: false, error: timedOut ? '连接超时' : '状态刷新失败' };
   }
+  return status;
+}
+
+async function refreshLive() {
+  if (BUSY || loading) return;
+  const view = reqSeq, seq = ++liveSeq;
+  const status = await readStatus();
   if (seq !== liveSeq || view !== reqSeq) return;
+  if (automatic && status.connected && (!baseline || !matchesSave(status))) {
+    await scanSlots();
+    return;
+  }
   if (status.connected && localPaths.has(localPath) && !matchesSave(status)) {
     // Re-read current local save once in case the game settled capacity or auto-saved at a shrine
     try {
@@ -1049,40 +1174,6 @@ async function refreshLive() {
   if (seq === liveSeq && view === reqSeq) applyLive(status);
 }
 
-async function loadSaveByPath(path) {
-  if (!path) return;
-  if (BUSY) return;
-  const seq = beginLoad();
-  showError('');
-  try {
-    const res = await fetch('/api/analyze-path', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Nioh3-Client': 'capacity-helper' },
-      body: JSON.stringify({ path })
-    });
-    const json = await res.json();
-    if (!res.ok) throw new Error(json.error || '读取存档失败');
-    if (seq !== reqSeq) return;
-    traceUI('local save loaded');
-    localPath = path;
-    DATA = json;
-    selectedPointId = null;
-    populateEraSelect();
-    renderAll();
-  } catch (e) {
-    if (seq === reqSeq) {
-      showError(e.message);
-      $('saveSelect').value = localPath || '';
-    }
-  } finally {
-    if (seq === reqSeq) {
-      loading = false;
-      if (localPath) refreshLive();
-      else { traceUI('local save unavailable'); refreshLive(); }
-    }
-  }
-}
-
 async function loadSaveFile(file) {
   if (BUSY) return;
   const seq = beginLoad();
@@ -1097,8 +1188,11 @@ async function loadSaveFile(file) {
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || '解析存档失败');
     if (seq !== reqSeq) return;
+    automatic = false;
+    matchBlock = '';
     traceUI('external save loaded (analysis only)');
     localPath = '';
+    $('saveSelect').title = '外部存档仅供查漏，选择自动匹配可重新连接';
     $('saveSelect').selectedIndex = -1;
     DATA = json;
     selectedPointId = null;
@@ -1710,7 +1804,7 @@ $('moduleTabs').querySelectorAll('.seg-tab').forEach(btn => {
   });
 });
 
-$('saveSelect').addEventListener('change', e => loadSaveByPath(e.target.value));
+$('saveSelect').addEventListener('change', e => scanSlots(e.target.value, true));
 $('btnPickFile').addEventListener('click', () => $('fileInput').click());
 $('fileInput').addEventListener('change', e => { if (e.target.files[0]) loadSaveFile(e.target.files[0]); });
 
@@ -1752,8 +1846,8 @@ $('shopShowDone').addEventListener('change', renderShopsTab);
 
 $('refreshLive').addEventListener('click', () => {
   if (BUSY || loading) return;
-  if (!DATA) void init(true);
-  else if (localPath && localPaths.has(localPath)) loadSaveByPath(localPath);
+  if (!Object.keys(MAP_CFG.eras || {}).length) void init();
+  else if (!DATA || automatic || localPath) void scanSlots(automatic ? '' : localPath, true);
   else refreshLive();
 });
 setInterval(refreshLive, 15000);

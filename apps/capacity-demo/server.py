@@ -148,6 +148,13 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/saves":
             saves = discover_local_saves()
+            for entry in saves:
+                try:
+                    stat = Path(entry["path"]).stat()
+                    entry["stamp"] = str(stat.st_mtime_ns)
+                    entry["modified"] = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+                except (OSError, ValueError, OverflowError):
+                    entry["modified"] = "时间未知"
             record(f"local_saves={len(saves)}")
             self._send_json(HTTPStatus.OK, {"saves": saves})
             return
