@@ -14,7 +14,7 @@ Live integration targets PC game version **3.1.1.0**. Back up your save before u
 
 ## Updates and privacy
 
-The helper checks the public GitHub Releases API at startup and when you press the update button. Successful checks are cached for one minute. A newer stable version opens its release page only when selected. Install it manually. Save contents and paths stay on your computer. Offline analysis works without GitHub access.
+The helper checks the public GitHub Releases API at startup and when you press the update button. Successful checks are cached for one minute. Starting with v1.1.0, the desktop app shows release notes and size, downloads after confirmation, verifies the GitHub asset size and SHA-256 digest, then uses Windows PowerShell to replace the executable in place and restart. The original file name stays unchanged. The folder must be writable. Versions 1.0.0 and 1.0.1 require one manual upgrade. Save contents and paths stay on your computer. Offline analysis works without GitHub access.
 
 ## Building from source
 
@@ -25,7 +25,7 @@ py -3.13 -m pip install pywebview==6.2.1 pyinstaller==6.22.3
 ./build.ps1
 ~~~
 
-The build compiles the read-only save reader, then packages the desktop app into dist/Nioh3-Skill-Capacity-Helper.exe. To run from source after compiling the reader, use py -3.13 apps/capacity-demo/server.py. For a release, set VERSION in apps/capacity-demo/updates.py and publish a matching stable vMAJOR.MINOR.PATCH tag with the Windows EXE.
+The build compiles the read-only save reader, then packages the desktop app into dist/Nioh3-Skill-Capacity-Helper.exe. To run from source after compiling the reader, use py -3.13 apps/capacity-demo/server.py. For a release, set VERSION in apps/capacity-demo/updates.py and publish a matching stable vMAJOR.MINOR.PATCH tag with the Windows EXE named Nioh3-Skill-Capacity-Helper-vMAJOR.MINOR.PATCH.exe.
 
 ## Credits and license
 

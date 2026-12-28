@@ -357,6 +357,16 @@ def main() -> None:
             def bind(self, win: Any) -> None:
                 self._win = win
 
+            def update_progress(self):
+                return updates.progress()
+
+            def install_update(self, version: str) -> str:
+                def shutdown():
+                    record("verified update ready")
+                    _drain_writes()
+                    self._win.destroy()
+                return updates.install(version, shutdown)
+
             def export_logs(self, ui_log: str) -> str:
                 filename = datetime.now().strftime("Nioh3-Helper-%Y%m%d-%H%M%S.txt")
                 selection = self._win.create_file_dialog(

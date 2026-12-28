@@ -532,7 +532,7 @@
   .toast-bar.ok { background: var(--ok-bg); border: 1px solid var(--ok-bd); color: var(--ok-fg); }
   .toast-bar.err { background: var(--miss-bg); border: 1px solid var(--miss-bd); color: var(--miss-fg); }
   .empty { text-align: center; padding: 34px 12px; color: var(--muted); font-size: 13px; }
-  #grantDialog {
+  #updateDialog, #grantDialog {
     margin: auto;
     width: min(432px, calc(100vw - 32px));
     background: #f2f5fa;
@@ -541,7 +541,7 @@
     border-radius: 12px;
     box-shadow: 0 16px 48px rgba(20, 36, 54, 0.24);
   }
-  #grantDialog::backdrop {
+  #updateDialog::backdrop, #grantDialog::backdrop {
     background: rgba(22, 34, 48, 0.38);
     backdrop-filter: blur(3px);
   }
@@ -555,8 +555,14 @@
   #grantItem { flex-shrink: 0; }
   #grantPoint { font-size: 14px; overflow-wrap: anywhere; }
   #grantNote { line-height: 1.8; color: #495f76; }
-  #grantDialog footer { justify-content: flex-end; border-top: 1px solid #d6e0ec; margin-top: 18px; padding-top: 14px; }
+  #updateDialog footer, #grantDialog footer { justify-content: flex-end; border-top: 1px solid #d6e0ec; margin-top: 18px; padding-top: 14px; }
   #grantDialog .btn { min-width: 82px; height: 34px; }
+  #updateDialog { width: min(510px, 92vw); padding: 22px; }
+  #updateDialog h2 { font-size: 18px; margin: 0 0 8px; }
+  #updateNotes { max-height: 32vh; overflow: auto; padding: 12px; background: #fff; border: 1px solid #d6e0ec; border-radius: 7px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; font: inherit; }
+  #updateDialog footer { display:flex; gap:10px; }
+  #updateProgress { width:100%; accent-color:#2166ad; }
+  #updateStatus, #updateMeta { color: #465d75; font-size:13px; }
 </style>
 </head>
 <body>
@@ -737,6 +743,17 @@
   </footer>
 </div>
 
+<dialog id="updateDialog" aria-labelledby="updateHeading">
+  <h2 id="updateHeading">发现新版本</h2>
+  <div id="updateMeta"></div>
+  <pre id="updateNotes"></pre>
+  <progress id="updateProgress" value="0" max="100" hidden></progress>
+  <div id="updateStatus" role="status"></div>
+  <footer>
+    <button class="btn" id="updateLater">稍后再说</button>
+    <button class="btn btn-primary" id="updateNow">立即更新</button>
+  </footer>
+</dialog>
 <dialog id="grantDialog" aria-labelledby="grantHeading" aria-describedby="grantItem grantPoint grantNote">
   <form method="dialog">
     <header>
@@ -1809,7 +1826,57 @@ $('exportLogs').addEventListener('click', async () => {
   }
 });
 
-let releaseUrl = '';
+let pendingRelease = null, installing = false;
+const updateDialog = $('updateDialog');
+function showUpdate() {
+  const item = pendingRelease;
+  if (!item || installing || updateDialog.open || BUSY || grantDialog.open) return;
+  const canInstall = !!(item.sha256 && window.pywebview?.api?.install_update);
+  $('updateMeta').textContent = 'v' + item.current + ' → v' + item.latest +
+    (item.size ? ' · ' + (item.size / 1048576).toFixed(1) + ' MB' : '');
+  $('updateNotes').textContent = item.notes || '暂无更新说明';
+  $('updateNow').textContent = '立即更新';
+  $('updateNow').disabled = !canInstall;
+  $('updateProgress').hidden = true;
+  $('updateStatus').textContent = canInstall ? '下载并校验成功后，助手将自动替换并重启。' :
+    (item.sha256 ? '请在桌面版中更新。' : '尚无可校验的安装包，请稍后重试。');
+  updateDialog.showModal();
+}
+$('updateLater').onclick = () => updateDialog.close();
+updateDialog.oncancel = event => { if (installing) event.preventDefault(); };
+$('updateNow').onclick = async () => {
+  if (installing || BUSY || !pendingRelease?.sha256) return;
+  installing = true;
+  const item = pendingRelease, api = window.pywebview.api;
+  const bar = $('updateProgress'), status = $('updateStatus');
+  $('updateNow').disabled = $('updateLater').disabled = true;
+  bar.hidden = false;
+  bar.value = 0;
+  status.textContent = '正在连接下载服务器…';
+  const timer = setInterval(async () => {
+    try {
+      const state = await api.update_progress();
+      if (!installing || state.phase === 'idle') return;
+      bar.value = Math.min(100, Math.floor(100 * state.bytes / item.size));
+      status.textContent = state.phase === 'verify' ? '下载完成，正在校验并准备重启…' :
+        '正在下载 ' + bar.value + '% · ' + (state.bytes / 1048576).toFixed(1) + ' MB';
+    } catch {}
+  }, 300);
+  try {
+    const error = await api.install_update(item.latest);
+    if (!error) { status.textContent = '校验通过，正在重启…'; return; }
+    status.textContent = error;
+    if (error.includes('发布信息')) pendingRelease = null;
+  } catch {
+    status.textContent = '更新失败，请稍后重试。';
+  } finally {
+    clearInterval(timer);
+    installing = false;
+    $('updateNow').disabled = $('updateLater').disabled = false;
+    $('updateNow').textContent = '重试';
+    if (!pendingRelease) $('updateNow').disabled = true;
+  }
+};
 async function checkUpdate(manual) {
   const button = $('checkUpdate');
   if (button.disabled) return;
@@ -1822,13 +1889,12 @@ async function checkUpdate(manual) {
     });
     if (!response.ok) throw new Error();
     const result = await response.json();
-    if (result.available) {
-      releaseUrl = result.url;
-      button.textContent = '下载新版 v' + result.latest;
-      button.classList.add('available');
-      button.title = '打开 GitHub 发布页，手动下载新版';
-    }
-    if (manual) $('linkNotice').textContent = result.available ? '发现新版本' : '已是最新版本';
+    pendingRelease = result.available ? result : null;
+    button.textContent = result.available ? '更新至 v' + result.latest : '检查更新';
+    button.classList.toggle('available', result.available);
+    button.title = '查看助手更新';
+    if (manual) $('linkNotice').textContent = result.available ? '' : '已是最新版本';
+    if (result.available && (manual || window.pywebview?.api?.install_update)) showUpdate();
   } catch {
     if (manual) $('linkNotice').textContent = '暂时无法检查更新，请稍后重试。';
   } finally {
@@ -1836,7 +1902,7 @@ async function checkUpdate(manual) {
   }
 }
 $('checkUpdate').addEventListener('click', () => {
-  if (releaseUrl) void openExternal(releaseUrl);
+  if (pendingRelease?.sha256) showUpdate();
   else void checkUpdate(true);
 });
 fetch('/api/health').then(r => r.json()).then(info => {
@@ -1844,7 +1910,7 @@ fetch('/api/health').then(r => r.json()).then(info => {
 }).catch(() => {});
 void checkUpdate(false);
 
-window.addEventListener('pywebviewready', initWindowChrome);
+window.addEventListener('pywebviewready', () => { initWindowChrome(); showUpdate(); });
 initWindowChrome();
 
 init();
