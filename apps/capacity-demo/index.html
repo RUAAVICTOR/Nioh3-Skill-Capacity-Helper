@@ -139,6 +139,7 @@
     border: 1px solid #c7d2e0;
     color: var(--muted);
   }
+  #liveText { max-width: 235px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .live-pill.connected {
     background: var(--ok-bg);
     border-color: var(--ok-bd);
@@ -729,6 +730,7 @@
   <footer class="toplinks">
     <span class="credits">作者：MasterBayesian · Saber_Li<span id="creditsVersion"></span></span>
     <span id="linkNotice" role="status"></span>
+    <button type="button" id="exportLogs" title="保存本次运行的连接诊断，不含存档、路径或账号，不会自动上传">导出日志</button>
     <button type="button" id="checkUpdate" title="通过 GitHub 检查助手新版本">检查更新</button>
     <button type="button" id="joinGroup">加入QQ群</button>
     <button type="button" id="github">GitHub</button>
@@ -770,20 +772,44 @@ function beginLoad() {
   return ++reqSeq;
 }
 
-function matchesSave(status) {
-  if (!DATA || !localPaths.has(localPath) || !status.connected) return false;
+const uiLog = [];
+function traceUI(message) {
+  uiLog.push(new Date().toISOString() + '  ' + message);
+  if (uiLog.length > 100) uiLog.shift();
+}
+
+function timeoutSignal(ms) {
+  if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
+function saveMismatch(status) {
+  if (!status.connected) return '未读到游戏状态';
+  if (!DATA) return localPaths.size ? '本机存档未加载' : '未检测到本机存档';
+  if (!localPaths.has(localPath)) return '外部存档';
+  if (baseline && status.pid !== baseline.pid) return '游戏进程已变化';
   const saved = baseline || {
     capacity: DATA.summary,
     bag_notes: Object.fromEntries(DATA.summary.map(s => [s.category, s.notes_held])),
     live_picked_ids: DATA.map_points.filter(p => p.opened).map(p => p.object_id)
   };
-  return (!baseline || status.pid === baseline.pid) && saved.capacity.length === 3 &&
-    saved.capacity.every(s => status.capacity?.some(c => c.category === s.category &&
-      c.base === s.base && c.added === s.added) &&
-      status.bag_notes?.[s.category] === saved.bag_notes[s.category]) &&
-    Array.isArray(status.live_picked_ids) &&
-    saved.live_picked_ids.length === status.live_picked_ids.length &&
-    saved.live_picked_ids.every(id => status.live_picked_ids.includes(id));
+  const issues = [];
+  if (saved.capacity.length !== 3) return '存档容量数据不完整';
+  for (const item of saved.capacity) {
+    const cur = status.capacity?.find(c => c.category === item.category);
+    if (!cur || cur.base !== item.base || cur.added !== item.added) issues.push('容量');
+    if (status.bag_notes?.[item.category] !== saved.bag_notes[item.category]) issues.push('背包手记');
+  }
+  if (!Array.isArray(status.live_picked_ids) ||
+      saved.live_picked_ids.length !== status.live_picked_ids.length ||
+      saved.live_picked_ids.some(id => !status.live_picked_ids.includes(id))) issues.push('地图拾取');
+  return issues.length ? [...new Set(issues)].join('、') + '不匹配' : '';
+}
+
+function matchesSave(status) {
+  return !saveMismatch(status);
 }
 
 function buildExpectedSession() {
@@ -820,7 +846,26 @@ function matchesGrantDelta(status, pt) {
 
 function applyLive(status, grantPt = null) {
   const matched = grantPt ? matchesGrantDelta(status, grantPt) : matchesSave(status);
-  LIVE = matched ? status : { connected: false, error: status.error || '进度不匹配' };
+  const reason = matched ? '' : grantPt ? '获取后进度未同步' : saveMismatch(status);
+  if (!loading) {
+    traceUI('slot=' + ([...localPaths].indexOf(localPath) + 1) + ' ' + (reason || '已连接'));
+    if (!matched && status.connected && DATA && localPaths.has(localPath)) {
+      const savedIds = DATA.map_points.filter(p => p.opened).map(p => p.object_id);
+      const currentIds = status.live_picked_ids || [];
+      traceUI('save_only=' + savedIds.filter(id => !currentIds.includes(id)).join(',') +
+        ' game_only=' + currentIds.filter(id => !savedIds.includes(id)).join(','));
+      for (const s of DATA.summary) {
+        const c = status.capacity?.find(v => v.category === s.category);
+        traceUI(s.category + ' capacity(save/game)=' + s.total + '/' + c?.total +
+          ' notes(save/game)=' + s.notes_held + '/' + status.bag_notes?.[s.category]);
+      }
+    }
+  }
+  LIVE = matched ? status : { connected: false, error: status.error || reason };
+  $('livePill').title = matched ? '本机存档与游戏进度一致' :
+    !localPath && DATA ? '手动打开的存档仅供查漏，请从下拉列表选择本机存档。' :
+    LIVE.error + (status.connected ? '。请选择当前角色对应的本机存档，在神社保存后刷新。' : '。') +
+    '若仍失败，请导出日志。';
   baseline = matched ? status : null;
   $('livePill').classList.toggle('connected', !!matched);
   $('liveText').textContent = loading ? '正在读取存档' : !localPath && DATA ? '外部存档 · 仅查漏' :
@@ -919,24 +964,29 @@ function pointTitle(pt) {
   return `${reg} · ${kind}`;
 }
 
-async function init() {
+async function init(retry = false) {
+  const previous = reqSeq;
   try {
     const [cfgRes, savesRes] = await Promise.all([fetch('/api/map-config'), fetch('/api/saves')]);
+    if (!cfgRes.ok || !savesRes.ok) throw new Error("无法读取本机存档列表");
     MAP_CFG = await cfgRes.json();
     const saves = (await savesRes.json()).saves || [];
+    if (retry && previous !== reqSeq) return;
     const sel = $('saveSelect');
+    localPaths.clear();
     saves.forEach(s => localPaths.add(s.path));
     if (saves.length) {
       sel.innerHTML = saves.map((s, idx) => `<option value="${esc(s.path)}">本机存档 ${idx + 1}</option>`).join('');
-      if (!reqSeq) await loadSaveByPath(saves[0].path);
+      if (!reqSeq || (retry && !DATA)) await loadSaveByPath(saves[0].path);
       else sel.selectedIndex = -1;
     } else {
       sel.innerHTML = '<option value="">未检测到本机存档</option>';
     }
   } catch (e) {
+    traceUI('initialization failed');
     showError('初始化失败：' + e.message);
   }
-  if (!reqSeq) refreshLive();
+  if (!reqSeq || (retry && !DATA && previous === reqSeq)) refreshLive();
 }
 
 async function refreshLive() {
@@ -944,11 +994,13 @@ async function refreshLive() {
   const view = reqSeq, seq = ++liveSeq;
   let status;
   try {
-    const res = await fetch('/api/live/status', {signal: AbortSignal.timeout(12000)});
+    const res = await fetch('/api/live/status', {signal: timeoutSignal(12000)});
     if (!res.ok) throw new Error();
     status = await res.json();
-  } catch {
-    status = { connected: false, error: '状态刷新失败' };
+  } catch (error) {
+    const timedOut = ['AbortError', 'TimeoutError'].includes(error.name);
+    traceUI(timedOut ? 'status timeout' : 'status request failed');
+    status = { connected: false, error: timedOut ? '连接超时' : '状态刷新失败' };
   }
   if (seq !== liveSeq || view !== reqSeq) return;
   if (status.connected && localPaths.has(localPath) && !matchesSave(status)) {
@@ -958,7 +1010,7 @@ async function refreshLive() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Nioh3-Client': 'capacity-helper' },
         body: JSON.stringify({ path: localPath }),
-        signal: AbortSignal.timeout(12000)
+        signal: timeoutSignal(12000)
       });
       if (r2.ok && seq === liveSeq && view === reqSeq) {
         const fresh = await r2.json();
@@ -974,7 +1026,8 @@ async function refreshLive() {
         DATA = prevData;
         baseline = prevBase;
       }
-    } catch {}
+      if (!r2.ok) traceUI('save refresh HTTP ' + r2.status);
+    } catch { traceUI('save refresh failed'); }
   }
   if (seq === liveSeq && view === reqSeq) applyLive(status);
 }
@@ -993,6 +1046,7 @@ async function loadSaveByPath(path) {
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || '读取存档失败');
     if (seq !== reqSeq) return;
+    traceUI('local save loaded');
     localPath = path;
     DATA = json;
     selectedPointId = null;
@@ -1007,7 +1061,7 @@ async function loadSaveByPath(path) {
     if (seq === reqSeq) {
       loading = false;
       if (localPath) refreshLive();
-      else applyLive({connected: false, error: '仅查漏'});
+      else { traceUI('local save unavailable'); refreshLive(); }
     }
   }
 }
@@ -1026,6 +1080,7 @@ async function loadSaveFile(file) {
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || '解析存档失败');
     if (seq !== reqSeq) return;
+    traceUI('external save loaded (analysis only)');
     localPath = '';
     $('saveSelect').selectedIndex = -1;
     DATA = json;
@@ -1679,7 +1734,9 @@ $('shopNgSelect').addEventListener('change', renderShopsTab);
 $('shopShowDone').addEventListener('change', renderShopsTab);
 
 $('refreshLive').addEventListener('click', () => {
-  if (localPath && localPaths.has(localPath)) loadSaveByPath(localPath);
+  if (BUSY || loading) return;
+  if (!DATA) void init(true);
+  else if (localPath && localPaths.has(localPath)) loadSaveByPath(localPath);
   else refreshLive();
 });
 setInterval(refreshLive, 15000);
@@ -1724,6 +1781,34 @@ $('github').addEventListener('click', () => {
   void openExternal('https://github.com/Master-Bayesian/Nioh3-Scroll-Generator');
 });
 
+$('exportLogs').addEventListener('click', async () => {
+  const button = $('exportLogs');
+  button.disabled = true;
+  const log = uiLog.join('\n');
+  try {
+    if (window.pywebview?.api?.export_logs) {
+      const result = await window.pywebview.api.export_logs(log);
+      $('linkNotice').textContent = result === 'saved' ? '日志已保存，可发给开发者排查。' :
+        result === 'cancelled' ? '已取消导出。' : '请选择 .txt 文件。';
+    } else {
+      const res = await fetch('/api/diagnostics', {method: 'POST',
+        headers: {'X-Nioh3-Client': 'capacity-helper'}, body: '{}'});
+      if (!res.ok) throw new Error();
+      const text = (await res.json()).text;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(['\uFEFF', text, '\n', log], {type:'text/plain'}));
+      a.download = 'Nioh3-Helper-' + Date.now() + '.txt';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      $('linkNotice').textContent = '请在浏览器下载列表中查看日志。';
+    }
+  } catch {
+    $('linkNotice').textContent = '日志导出失败，请换一个可写的保存位置。';
+  } finally {
+    button.disabled = false;
+  }
+});
+
 let releaseUrl = '';
 async function checkUpdate(manual) {
   const button = $('checkUpdate');
@@ -1733,7 +1818,7 @@ async function checkUpdate(manual) {
   try {
     const response = await fetch('/api/check-update', {
       method: 'POST', headers: {'X-Nioh3-Client': 'capacity-helper', 'Content-Type': 'application/json'},
-      body: '{}', signal: AbortSignal.timeout(9000)
+      body: '{}', signal: timeoutSignal(9000)
     });
     if (!response.ok) throw new Error();
     const result = await response.json();

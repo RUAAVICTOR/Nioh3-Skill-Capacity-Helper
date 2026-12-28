@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from datetime import datetime
+import sys
 import ctypes
 import live_bridge
 import updates
@@ -30,6 +33,33 @@ from live_bridge import (
     inject_live_markers,
 )
 
+# Keep a bounded, session-only log. Never record paths, request bodies or exception text.
+_events = deque(maxlen=200)
+_event_lock = threading.Lock()
+
+
+def record(message):
+    with _event_lock:
+        _events.append(f"{datetime.now().isoformat(timespec='seconds')}  {message}")
+
+
+def report():
+    with _event_lock:
+        lines = list(_events)
+    return "\n".join([f"Nioh 3 Skill Capacity Helper v{updates.VERSION}",
+                      f"Windows {sys.getwindowsversion().build} | Game target {live_bridge.SUPPORTED_VERSION}",
+                      "本次运行诊断日志（未包含存档文件、路径或账号）", *lines])
+
+
+def log_status(status):
+    fields = {key: status[key] for key in ("connected", "version", "pid", "stage",
+              "winerror", "exception", "error") if key in status}
+    if status.get("connected"):
+        fields["markers"] = len(status["markers"])
+        fields["picked"] = len(status["live_picked_ids"])
+    record("live " + json.dumps(fields, ensure_ascii=False))
+
+
 SHUTTING_DOWN = threading.Event()
 INDEX_PATH = DEMO_ROOT / "index.html"
 MAPS_DIR = DEMO_ROOT / "maps"
@@ -54,7 +84,7 @@ MAP_CALIBRATION_CACHE: dict[str, Any] = (
 
 
 class CapacityDemoHandler(BaseHTTPRequestHandler):
-    server_version = "Nioh3CapacityDemo/0.1"
+    server_version = f"Nioh3CapacityHelper/{updates.VERSION}"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -84,11 +114,16 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
             return
         try:
             handler()
-        except live_bridge.LiveError as exc:
+        except (live_bridge.LiveError, live_bridge.ProbeError) as exc:
+            record(f"operation {type(exc).__name__} stage={getattr(exc, 'stage', 'guard')} winerror={getattr(exc, 'code', None)}")
             self._send_json(400, {"error": str(exc)})
         except (ConnectionError, TimeoutError):
             self.close_connection = True
-        except Exception:
+        except Exception as exc:
+            route = self.path.split("?", 1)[0]
+            if route not in ("/api/analyze-path", "/api/analyze-upload", "/api/saves", "/api/live/status"):
+                route = "request"
+            record(f"{route} failed {type(exc).__name__} winerror={getattr(exc, 'winerror', None)}")
             self._send_json(400, {"error": "操作失败，请检查存档、游戏状态和访问权限。"})
 
     def do_GET(self) -> None:
@@ -112,7 +147,9 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/api/saves":
-            self._send_json(HTTPStatus.OK, {"saves": discover_local_saves()})
+            saves = discover_local_saves()
+            record(f"local_saves={len(saves)}")
+            self._send_json(HTTPStatus.OK, {"saves": saves})
             return
         if path == "/api/map-config":
             self._send_json(HTTPStatus.OK, MAP_CALIBRATION_CACHE)
@@ -132,7 +169,9 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到地图"})
             return
         if path == "/api/live/status":
-            self._send_json(HTTPStatus.OK, get_live_status(MAP_POINTS_LIST))
+            status = get_live_status(MAP_POINTS_LIST)
+            log_status(status)
+            self._send_json(HTTPStatus.OK, status)
             return
         if path == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True, "live_supported": True, "version": updates.VERSION})
@@ -164,6 +203,9 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
 
         if len(raw) != length:
             raise ValueError
+        if path == "/api/diagnostics":
+            self._send_json(200, {"text": report()})
+            return
         if path == "/api/check-update":
             try:
                 result = updates.check_update()
@@ -177,13 +219,16 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
             if requested not in {entry["path"] for entry in discover_local_saves()}:
                 self._send_json(403, {"error": "仅可读取自动发现的本机存档"})
                 return
-            self._send_json(200, analyze_save_path(Path(requested), catalog=CATALOG_CACHE))
+            result = analyze_save_path(Path(requested), catalog=CATALOG_CACHE)
+            record("local_save parsed")
+            self._send_json(200, result)
             return
         if path == "/api/analyze-upload":
             result = analyze_decrypted_save(
                 decrypt_save_bytes(raw), source_name="SAVEDATA.BIN",
                 file_sha256=hashlib.sha256(raw).hexdigest(), catalog=CATALOG_CACHE,
             )
+            record("external_save parsed (analysis only)")
             self._send_json(200, result)
             return
         if path not in ("/api/live/mark", "/api/live/clear", "/api/live/grant-point"):
@@ -231,6 +276,7 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
                 self._send_json(503, {"error": "助手正在关闭"})
                 return
             live_now = get_live_status(MAP_POINTS_LIST)
+            log_status(live_now)
             if not live_now.get("connected") or live_now.get("pid") != expected["pid"]:
                 self._send_json(409, {"error": "游戏会话已变化，请刷新后再操作"})
                 return
@@ -238,6 +284,7 @@ class CapacityDemoHandler(BaseHTTPRequestHandler):
             if (cur_cap != exp_cap
                     or live_now.get("bag_notes") != expected["bag_notes"]
                     or set(live_now.get("live_picked_ids", [])) != set(expected["picked_ids"])):
+                record("write blocked: progress mismatch")
                 self._send_json(409, {"error": "检测到游戏内已切换存档或进度变化，请先刷新后再操作"})
                 return
             if grant:
@@ -277,6 +324,7 @@ def main() -> None:
     parser.add_argument("--server-only", action="store_true", help="Run HTTP server without native desktop window")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    record("startup " + ("server" if args.server_only else "desktop"))
 
     preferred_port = args.port if args.port > 0 else (8765 if args.server_only else 0)
     httpd = _bind_server(args.host, preferred_port)
@@ -308,6 +356,19 @@ def main() -> None:
 
             def bind(self, win: Any) -> None:
                 self._win = win
+
+            def export_logs(self, ui_log: str) -> str:
+                filename = datetime.now().strftime("Nioh3-Helper-%Y%m%d-%H%M%S.txt")
+                selection = self._win.create_file_dialog(
+                    webview.FileDialog.SAVE, save_filename=filename,
+                    file_types=("Text files (*.txt)",))
+                if not selection:
+                    return "cancelled"
+                target = Path(selection if isinstance(selection, str) else selection[0])
+                if target.suffix.lower() != ".txt":
+                    return "invalid"
+                target.write_text(report() + "\n" + ui_log[:32768], encoding="utf-8-sig")
+                return "saved"
 
             def open_external(self, url: str) -> bool:
                 if not isinstance(url, str) or url not in (
@@ -352,7 +413,8 @@ def main() -> None:
         win_api.bind(window)
         window.events.closing += _drain_writes
         webview.start(gui="edgechromium")
-    except Exception:
+    except Exception as exc:
+        record(f"desktop fallback {type(exc).__name__}")
         opened = not args.no_browser and webbrowser.open(url)
         hint = "已切换至浏览器，使用结束后点击确定关闭服务。" if opened else "请安装 WebView2 后重试。"
         ctypes.windll.user32.MessageBoxW(None, "桌面窗口启动失败。" + hint, "仁王3 技能容量查漏助手", 0x30)

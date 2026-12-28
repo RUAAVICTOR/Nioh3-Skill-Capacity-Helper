@@ -31,6 +31,15 @@ _SESSION_WRITTEN_MARKERS: dict[int, dict[int, tuple[int, int, int, int]]] = {}
 _marker_owner = None
 
 
+class ProbeError(RuntimeError):
+    def __init__(self, stage, message, code=None):
+        self.stage = stage
+        self.code = code
+        if code == 5:
+            message = "访问被拒绝，请检查游戏和助手的运行权限"
+        super().__init__(message)
+
+
 class LiveError(RuntimeError):
     """Safe to display to the player."""
 
@@ -243,7 +252,7 @@ def find_nioh3_pid(k32: ctypes.WinDLL | None = None) -> int:
     k32 = k32 or _kernel32()
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
-        raise RuntimeError("无法枚举系统进程")
+        raise ProbeError("process_list", "无法枚举系统进程", ctypes.get_last_error())
     try:
         pe = PROCESSENTRY32W()
         pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
@@ -262,7 +271,7 @@ def find_module_base(pid: int, k32: ctypes.WinDLL | None = None) -> int:
     k32 = k32 or _kernel32()
     snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
     if not snap or snap == ctypes.c_void_p(-1).value:
-        raise RuntimeError("无法枚举 Nioh3.exe 模块基址")
+        raise ProbeError("module_list", "无法枚举 Nioh3.exe 模块基址", ctypes.get_last_error())
     try:
         me = MODULEENTRY32W()
         me.dwSize = ctypes.sizeof(MODULEENTRY32W)
@@ -274,7 +283,7 @@ def find_module_base(pid: int, k32: ctypes.WinDLL | None = None) -> int:
                     break
     finally:
         k32.CloseHandle(snap)
-    raise RuntimeError("未找到 Nioh3.exe 主模块")
+    raise ProbeError("module", "游戏主模块未就绪，请稍后刷新")
 
 
 def _get_file_version(exe_path: str) -> str | None:
@@ -308,15 +317,20 @@ class _LiveSession:
             access |= PROCESS_VM_WRITE | PROCESS_VM_OPERATION
         self.handle = self.k32.OpenProcess(access, False, self.pid)
         if not self.handle:
-            raise LiveError("无法连接游戏，请检查进程权限")
+            raise ProbeError("open_process", "无法连接游戏，请检查进程权限", ctypes.get_last_error())
 
         buf = ctypes.create_unicode_buffer(1024)
         n = wt.DWORD(1024)
         if not self.k32.QueryFullProcessImageNameW(self.handle, 0, buf, ctypes.byref(n)):
+            code = ctypes.get_last_error()
             self.close()
-            raise RuntimeError("无法查询 Nioh3.exe 路径")
+            raise ProbeError("image_path", "无法读取游戏程序路径", code)
         self.exe_path = buf.value
-        self.version = _get_file_version(self.exe_path) or "unknown"
+        self.version = _get_file_version(self.exe_path)
+        if not self.version:
+            code = ctypes.get_last_error()
+            self.close()
+            raise ProbeError("file_version", "无法读取游戏版本信息", code)
         if self.version != SUPPORTED_VERSION:
             self.close()
             raise LiveError(
@@ -341,7 +355,7 @@ class _LiveSession:
             self.handle, ctypes.c_void_p(addr), buf, size, ctypes.byref(read)
         )
         if not ok or read.value != size:
-            raise RuntimeError("读取游戏数据失败")
+            raise ProbeError("memory", "读取游戏数据失败", ctypes.get_last_error())
         return buf.raw
 
     def wpm(self, addr: int, data: bytes) -> None:
@@ -463,10 +477,16 @@ class _LiveSession:
 def get_live_status(catalog_points: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     if _WRITE_FAULT.is_set():
         return {"connected": False, "error": "恢复异常，请重启游戏和助手"}
+    stage = "session"
+    details = {}
     try:
         with _LiveSession(writable=False) as sess:
+            details = {"version": sess.version, "pid": sess.pid}
+            stage = "capacity"
             capacity = sess.read_capacity()
+            stage = "inventory"
             bag_notes = sess.read_bag_notes()
+            stage = "markers"
             with _LIVE_WRITE_LOCK:
                 nodes = sess.read_marker_nodes()
                 if _SESSION_WRITTEN_MARKERS:
@@ -498,6 +518,7 @@ def get_live_status(catalog_points: list[dict[str, Any]] | None = None) -> dict[
                             "z": s["z"],
                         }
                     )
+            stage = "world"
             live_picked_ids: list[int] = []
             if catalog_points:
                 tmap = {int(p["object_id"]): int(p.get("mask_bit", 0x100)) for p in catalog_points}
@@ -514,9 +535,17 @@ def get_live_status(catalog_points: list[dict[str, Any]] | None = None) -> dict[
                 "live_picked_ids": live_picked_ids,
             }
     except LiveError as exc:
-        return {"connected": False, "error": str(exc)}
-    except Exception:
-        return {"connected": False, "error": "无法读取游戏，请检查权限或进入游戏后刷新"}
+        return {"connected": False, "error": str(exc), "stage": stage, **details}
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if isinstance(exc, ProbeError) and (exc.stage != "memory" or code == 5):
+            stage, message = exc.stage, str(exc)
+        else:
+            part = {"capacity": "容量", "inventory": "背包", "markers": "地图标记",
+                    "world": "地图对象"}.get(stage, "游戏")
+            message = f"{part}读取失败，请进入关卡后刷新"
+        return {"connected": False, "error": message, "stage": stage, "winerror": code,
+                "exception": type(exc).__name__, **details}
 
 
 def inject_live_markers(
